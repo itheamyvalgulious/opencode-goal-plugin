@@ -253,6 +253,22 @@ export const P = {
   },
 
   /**
+   * Re-ask the reviewer for its conclusion line when a stage came back with
+   * tool calls only: no prose, no GATE/VERDICT. The stage prompt and all of its
+   * work are already in the reviewer's context, so a short nudge is enough.
+   */
+  stageNudge(stage: "gate" | "detail"): string {
+    return [
+      "【补充说明】你上一轮只执行了工具调用(或没有输出正文),没有给出结论行。",
+      stage === "gate"
+        ? "请直接给出初筛结论,单独占一行:GATE: COMPLETE / GATE: INCOMPLETE / GATE: IMPOSSIBLE"
+        : "请直接给出验收结论,单独占一行:VERDICT: PASS / VERDICT: FAIL / VERDICT: IMPOSSIBLE",
+      "如果你还在等待子代理/命令的结果,请等它们返回后再下结论,不要停在中间状态。",
+      "结论行不要加粗、不要放进代码块。",
+    ].join("\n")
+  },
+
+  /**
    * Stage 2 of a verification round: the detailed inspection, issued in the
    * same persistent reviewer session. It runs only after the delivery note was
    * judged to claim completion. Earlier findings stay in the session memory,

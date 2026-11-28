@@ -32,7 +32,9 @@ The executing model is never asked to judge its own work.
 - **False-stop suppression** — stops with too little output are treated as accidental and continued.
 - **Progress reports** — periodic btw-style summaries generated transiently (they do not enter the context).
 - **Guard rails** — consecutive verifier / prompt / execution failures auto-pause instead of spinning forever.
-- **Restart recovery** — active goals are persisted and resumed; in-flight reviews are reattached.
+- **Restart recovery** — active goals are persisted and resumed; in-flight reviews are reattached. When multiple plugin generations recover simultaneously, a shared recovery claim deduplicates them so the same goal is continued only once.
+- **No verdict, no penalty** — a stage that only ran tools is re-asked for its conclusion line instead of counting as a failed verification.
+- **Verification re-attach** — verification waits live only in memory; after a plugin reload a watchdog timer re-attaches stale stages, consuming judgments the reviewer already produced or re-issuing stalled stages, so the goal never gets stuck in `verifying`.
 - **Multi-instance safety** — storage is the source of truth; exactly one leader per location drives a goal.
 - **TUI sidebar** — status, phase, requirements and latest progress, with collapsible sections and a scrollable dialog.
 
@@ -162,6 +164,7 @@ Options are passed through the plugin entry (`plugins[].options`):
 | `verify_model` | same as main session | Reviewer model, `provider/model` or `provider/model#variant`. Empty → use the main session's model. |
 | `verify_agent` | `general` | OpenCode agent used by the persistent reviewer session. |
 | `verify_timeout_minutes` | `30` | Timeout for one review stage, in minutes. |
+| `verify_watchdog_seconds` | `30` | Re-attach verification stages after a plugin reload; `0` disables. |
 | `max_verify_errors` | `2` | Consecutive "no verdict" rounds before auto-pause. |
 | `progress_interval_minutes` | `10` | Progress report interval, in minutes. |
 | `min_text_chars` | `20` | Non-whitespace character threshold for the false-stop check. |

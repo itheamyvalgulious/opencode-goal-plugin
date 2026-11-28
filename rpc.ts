@@ -75,6 +75,12 @@ export type GoalRecord = {
   verifyClaim: GoalVerifyClaim | null
   /** When the current verification stage was (re)issued. */
   verifierStartedAt: number | null
+  /**
+   * Number of assistant messages in the reviewer transcript when the current
+   * stage was issued. Text from an older message (index < baseline) belongs to
+   * a previous round and must never be read as this round's answer.
+   */
+  verifyBaseline: number | null
   /** "provider/model" the persistent reviewer session runs on. */
   verifyModel: string | null
   /** How verifyModel was resolved when the reviewer was created: option / session. */

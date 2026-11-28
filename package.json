@@ -1,6 +1,6 @@
 {
   "name": "opencode-goal-plugin",
-  "version": "2.2.0",
+  "version": "2.2.2",
   "description": "Persistent goal mode for OpenCode v2: /goal with LLM-extracted implementation and acceptance requirements, an auto-continue loop, a persistent independent reviewer (delivery-note gate, then detailed inspection), progress reports, restart recovery, and a TUI sidebar.",
   "type": "module",
   "license": "GPL-3.0-only",

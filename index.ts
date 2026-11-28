@@ -62,6 +62,17 @@ const SETTLE_DEBOUNCE_MS = 1500
 const LEADER_HEARTBEAT_MS = 3_000
 const LEADER_STALE_MS = 12_000
 const EXEC_FAIL_RETRY_DELAY_MS = 30_000
+/**
+ * A verification stage may come back with tool calls only and no text at all
+ * (the reviewer ran a shell command, spawned subagents, then stopped). That is
+ * not a verdict, but it is also not a broken verification: nudge the reviewer
+ * a bounded number of times inside the same stage instead of burning the
+ * verification-error budget (which auto-pauses the goal).
+ */
+const MAX_STAGE_NUDGES = 2
+/** How long a recovery drive is considered fresh (cross-generation dedupe). */
+const RECOVERY_CLAIM_MS = 30_000
+const RECOVERY_KEY_PREFIX = "goals.v2.recovery."
 const DEBUG_LOG = "/tmp/opencode/goal-diag.log"
 const MAX_TIMEOUT_MS = 2_147_483_647
 /**
@@ -252,6 +263,7 @@ const normalizeGoal = (raw: unknown): GoalRecord | undefined => {
   g.promptFailures = 0
   g.execFailures = 0
   g.verifierStartedAt = g.verifierStartedAt ?? null
+  g.verifyBaseline = typeof g.verifyBaseline === "number" ? g.verifyBaseline : null
   g.verifyModel = g.verifyModel ?? null
   g.verifyModelSource = g.verifyModelSource ?? null
   g.lastVerifyAt = g.lastVerifyAt ?? null
@@ -269,6 +281,18 @@ export default {
     const progressIntervalMs = num(options.progress_interval_minutes, 10) * 60_000
     const minChars = num(options.min_text_chars, 20)
     const verifyTimeoutMs = num(options.verify_timeout_minutes, 30) * 60_000
+    /**
+     * Verification watchdog. A stage runs in an in-memory promise: if the plugin
+     * is reloaded while waiting, that promise dies with the old instance and the
+     * reviewer's answer is never consumed — the goal then sits in `verifying`
+     * forever (executor settles are ignored in that phase). The watchdog
+     * re-attaches instead of relying on the original caller.
+     */
+    const verifyWatchdogMs = num(options.verify_watchdog_seconds, 30) * 1000
+    /** Idle this long without a usable answer -> re-issue the stage. */
+    const STAGE_REISSUE_AFTER_MS = 60_000
+    /** Re-issues allowed per stage before it counts as a verification error. */
+    const MAX_STAGE_REISSUES = 3
     const maxPromptFailures = num(options.max_prompt_failures, 3)
     const maxVerifyErrors = num(options.max_verify_errors, 2)
     const maxExecFailures = num(options.max_exec_failures, 3)
@@ -289,6 +313,10 @@ export default {
 
     const busySessions = new Set<string>()
     const processing = new Set<string>()
+    /** Sessions whose verification stage is being driven by this instance. */
+    const stageInFlight = new Set<string>()
+    /** Per-session stage re-issues performed by the watchdog. */
+    const stageReissues = new Map<string, number>()
     const progressInFlight = new Set<string>()
     const lastSettleAt = new Map<string, number>()
     const execFailTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -475,22 +503,56 @@ export default {
      * is the number of assistant messages, used to tell whether a freshly
      * prompted reviewer actually produced new output.
      */
+    const assistantText = (m: SessionMessageLoose): string =>
+      (m.content ?? [])
+        .filter((part) => part?.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n")
+        .trim()
+
+    /**
+     * Tail of a session transcript.
+     *
+     * `text` is the last assistant message that actually carried prose, not
+     * simply the last assistant message: a run can end on a tool call, leaving
+     * a text-less message behind. Reading that empty message as the delivery
+     * note (or as the reviewer's answer) used to produce "no conclusion" rounds
+     * and empty verdict feedback. `completedAt` and `count` still describe the
+     * whole transcript, because the settle guard cares about the newest run.
+     */
     const lastAssistant = async (
       sessionID: string,
-    ): Promise<{ text: string; completedAt: number; count: number } | undefined> => {
+    ): Promise<
+      | { text: string; lastText: string; completedAt: number; textAt: number; textIndex: number; count: number }
+      | undefined
+    > => {
       try {
         const messages = (await ctx.session.context({ sessionID })) as SessionMessageLoose[]
         const assistant = messages.filter((m) => m?.type === "assistant")
-        const m = assistant[assistant.length - 1]
-        if (!m) return undefined
-        const text = (m.content ?? [])
-          .filter((part) => part?.type === "text")
-          .map((part) => part.text ?? "")
-          .join("\n")
-          .trim()
+        const last = assistant[assistant.length - 1]
+        if (!last) return undefined
+        let text = ""
+        let textAt = 0
+        let textIndex = -1
+        for (let i = assistant.length - 1; i >= 0; i -= 1) {
+          const message = assistant[i]
+          if (!message) continue
+          const candidate = assistantText(message)
+          if (candidate) {
+            text = candidate
+            textAt = message.time?.completed ?? message.time?.created ?? 0
+            textIndex = i
+            break
+          }
+        }
         return {
+          // Last prose in the transcript (may predate a final tool-call turn).
           text,
-          completedAt: m.time?.completed ?? m.time?.created ?? 0,
+          // Prose of the final message only; empty when the run ended on a call.
+          lastText: assistantText(last),
+          completedAt: last.time?.completed ?? last.time?.created ?? 0,
+          textAt,
+          textIndex,
           count: assistant.length,
         }
       } catch (e) {
@@ -688,6 +750,54 @@ export default {
     const deliveryNote = async (sessionID: string): Promise<string> =>
       (await lastAssistant(sessionID))?.text ?? ""
 
+    /** Last message of a session, whatever its type (recovery dedupe). */
+    const lastEntry = async (
+      sessionID: string,
+    ): Promise<{ type: string; text: string; at: number } | undefined> => {
+      try {
+        const messages = (await ctx.session.context({ sessionID })) as SessionMessageLoose[]
+        const m = messages[messages.length - 1]
+        if (!m) return undefined
+        return {
+          type: String(m.type ?? ""),
+          text: assistantText(m),
+          at: m.time?.completed ?? m.time?.created ?? 0,
+        }
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * Cross-generation recovery claim. After a plugin reload several leaked
+     * generations run recovery at once; without a shared claim each of them
+     * re-delivers the same "service restarted" prompt, and the executor wakes
+     * on a pile of identical messages. Whoever writes the claim last and still
+     * sees its own id after a short grace period is the only one that drives.
+     */
+    const claimRecovery = async (sessionID: string): Promise<boolean> => {
+      const key = `${RECOVERY_KEY_PREFIX}${sessionID}`
+      const id = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`
+      try {
+        const prev = (await ctx.storage.get(key)) as { at?: number } | undefined
+        if (prev && typeof prev.at === "number" && Date.now() - prev.at < RECOVERY_CLAIM_MS) return false
+        await ctx.storage.set(key, { id, at: Date.now() } as unknown as Parameters<typeof ctx.storage.set>[1])
+      } catch {
+        return true
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 700)
+        unrefTimer(timer)
+      })
+      if (disposed) return false
+      try {
+        const now = (await ctx.storage.get(key)) as { id?: string } | undefined
+        return now?.id === id
+      } catch {
+        return true
+      }
+    }
+
     /**
      * Waits for the reviewer to finish the prompt just admitted. A session that
      * was prompted again still carries its old transcript, so the answer only
@@ -696,18 +806,51 @@ export default {
     const waitForNewOutput = async (
       reviewerID: string,
       before: number,
-    ): Promise<{ text: string; completedAt: number; count: number } | undefined> => {
-      await withTimeout(ctx.session.wait({ sessionID: reviewerID }), verifyTimeoutMs, "verification")
-      let tail = await lastAssistant(reviewerID)
-      if (tail && tail.count > before) return tail
+      deadline: number,
+      baseline: number,
+    ): Promise<{ text: string; completedAt: number; textAt: number; count: number } | undefined> => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return undefined
+      await withTimeout(ctx.session.wait({ sessionID: reviewerID }), remaining, "verification")
+      const accept = (tail: Awaited<ReturnType<typeof lastAssistant>>) => {
+        if (!tail || tail.count <= before) return undefined
+        // Prose written before this stage's baseline belongs to an earlier
+        // round (or to the previous stage): an unanswered round must read as
+        // empty, never as last round's verdict. Message order is used instead
+        // of timestamps because both can land in the same millisecond.
+        return tail.textIndex >= baseline ? tail : { ...tail, text: "" }
+      }
+      const first = accept(await lastAssistant(reviewerID))
+      if (first) return first
       // wait() can resolve before the queued prompt is admitted; a short grace
       // period avoids judging the stale transcript of the previous round.
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 500)
         unrefTimer(timer)
       })
-      tail = await lastAssistant(reviewerID)
-      return tail && tail.count > before ? tail : undefined
+      return accept(await lastAssistant(reviewerID))
+    }
+
+    /** Feeds a stage answer into the state machine (gate or detail rules). */
+    const handleStageText = async (sessionID: string, stage: GoalVerifyStage, text: string) => {
+      if (stage === "gate") {
+        await processStageResult(sessionID, "gate", { gate: parseGateVerdict(text), text })
+      } else {
+        await processStageResult(sessionID, "detail", { verdict: parseVerifierVerdict(text), text })
+      }
+    }
+
+    /** True when the session has nothing running right now. */
+    const isSessionIdle = async (sessionID: string): Promise<boolean> => {
+      const settled = ctx.session.wait({ sessionID }).then(
+        () => true,
+        () => true,
+      )
+      const probe = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 150)
+        unrefTimer(timer)
+      })
+      return Promise.race([settled, probe])
     }
 
     /**
@@ -721,12 +864,15 @@ export default {
       if (!goal || goal.status !== "activated" || goal.phase !== "verifying" || !goal.verifyStage) return
       const stage = goal.verifyStage
       // Stamp the stage start BEFORE prompting: recovery uses it to tell a
-      // fresh stage answer from the transcript of the previous round.
+      // fresh stage answer from the transcript of the previous round. The
+      // message-count baseline is what actually separates the rounds.
+      const baseline = await assistantCount(reviewerID)
       let started = false
       await mutateGoal(sessionID, `verify-${stage}-start`, (g) => {
         if (g.status !== "activated" || g.phase !== "verifying" || g.verifyStage !== stage) return false
         started = true
         g.verifierStartedAt = Date.now()
+        g.verifyBaseline = baseline
       })
       if (!started) return
       const current = await getGoal(sessionID)
@@ -738,16 +884,28 @@ export default {
           : current.verifyClaim === "impossible"
             ? P.verifierImpossibleReview(current, note, current.verifications + 1, verifyAgent)
             : P.verifierReview(current, note, current.verifications + 1, verifyAgent)
-      const before = await assistantCount(reviewerID)
+      const deadline = Date.now() + verifyTimeoutMs
+      stageInFlight.add(sessionID)
       try {
-        log(`verify ${sessionID}: stage=${stage} reviewer=${reviewerID}`)
-        await ctx.session.prompt({ sessionID: reviewerID, text: prompt })
-        const tail = await waitForNewOutput(reviewerID, before)
-        const text = tail?.text ?? ""
-        if (stage === "gate") {
-          await processStageResult(sessionID, "gate", { gate: parseGateVerdict(text), text })
-        } else {
-          await processStageResult(sessionID, "detail", { verdict: parseVerifierVerdict(text), text })
+        let text = prompt
+        for (let attempt = 0; ; attempt += 1) {
+          const before = await assistantCount(reviewerID)
+          log(
+            `verify ${sessionID}: stage=${stage} reviewer=${reviewerID}${attempt > 0 ? ` (nudge ${attempt})` : ""}`,
+          )
+          await ctx.session.prompt({ sessionID: reviewerID, text })
+          const tail = await waitForNewOutput(reviewerID, before, deadline, baseline)
+          const answer = tail?.text ?? ""
+          if (!answer.trim() && attempt < MAX_STAGE_NUDGES) {
+            // Tool calls only (read/shell/spawn, then stop): there is no
+            // conclusion yet. Ask for the conclusion line instead of failing
+            // the round and burning the verification-error budget.
+            log(`verify ${sessionID}: stage=${stage} answered without any text; nudging`)
+            text = P.stageNudge(stage)
+            continue
+          }
+          await handleStageText(sessionID, stage, answer)
+          return
         }
       } catch (e) {
         logWarn(`verification stage ${stage} failed for ${sessionID}`, e)
@@ -757,6 +915,8 @@ export default {
           /* already settled or gone */
         }
         await processStageResult(sessionID, stage, { text: errMsg(e), failed: true })
+      } finally {
+        stageInFlight.delete(sessionID)
       }
     }
 
@@ -838,6 +998,7 @@ export default {
             g.verifierStartedAt = null
             g.turns += 1
           })
+          stageReissues.delete(sessionID)
           if (rejected) await sendPrompt(current, P.gateRejectedFeedback(result.text), "gate-reject")
           return
         }
@@ -1009,7 +1170,7 @@ export default {
           log(`stale settle ${sessionID}: no new output since the last verification`)
           return
         }
-        const short = nonWsLength(last?.text ?? "") < minChars
+        const short = nonWsLength(last?.lastText ?? "") < minChars
         await mutateGoal(sessionID, short ? "short-stop" : "stop", (g) => {
           g.stops += 1
           if (short) g.turns += 1
@@ -1064,6 +1225,76 @@ export default {
         }
       }
     }
+
+    // ── Verification watchdog (leader only) ───────────────────────────────
+
+    /**
+     * Re-attaches to verification stages whose driving promise is gone. A stage
+     * waits in memory, so a plugin reload while the reviewer is thinking leaves
+     * the goal stuck in `verifying`: the executor is ignored in that phase and
+     * nobody consumes the verdict. Every sweep:
+     *   - consumes a verdict the reviewer already produced for this stage,
+     *   - otherwise re-issues the stage once the reviewer is idle (bounded),
+     *   - otherwise lets the normal verification timeout path fail it.
+     */
+    const runVerifyWatchdog = async () => {
+      if (!(await refreshLeadership())) return
+      const { goals } = await readRegistry()
+      for (const goal of goals) {
+        if (goal.status !== "activated" || goal.phase !== "verifying") continue
+        if (stageInFlight.has(goal.sessionID)) continue
+        if (!(await ownsSession(goal.sessionID))) continue
+        const stage = goal.verifyStage
+        const reviewerID = goal.reviewerSessionID
+        if (!stage || !reviewerID) continue
+        try {
+          if (!(await isSessionIdle(reviewerID))) continue
+          const startedAt = goal.verifierStartedAt ?? 0
+          const tail = await lastAssistant(reviewerID)
+          const baseline = goal.verifyBaseline
+          const fresh =
+            tail && startedAt > 0 && tail.completedAt >= startedAt
+              ? baseline === null
+                ? tail.textAt >= startedAt
+                : tail.textIndex >= baseline
+              : false
+          if (fresh && tail) {
+            const text = tail.text
+            const parsed = stage === "gate" ? parseGateVerdict(text) : parseVerifierVerdict(text)
+            if (parsed || (stage === "gate" && text.trim())) {
+              log(`watchdog: consuming stale ${stage} answer for ${goal.sessionID}`)
+              await handleStageText(goal.sessionID, stage, text)
+              continue
+            }
+          }
+          if (startedAt <= 0 || Date.now() - startedAt < STAGE_REISSUE_AFTER_MS) continue
+          const tries = stageReissues.get(goal.sessionID) ?? 0
+          if (tries >= MAX_STAGE_REISSUES) {
+            log(`watchdog: ${stage} re-issued ${tries} times without a verdict; failing it`)
+            await finishVerificationError(
+              goal.sessionID,
+              stage,
+              goal,
+              `验收阶段 ${stage} 连续 ${tries} 次重新提问仍无结论`,
+            )
+            continue
+          }
+          stageReissues.set(goal.sessionID, tries + 1)
+          log(`watchdog: ${stage} appears stalled for ${goal.sessionID}; re-issuing (${tries + 1})`)
+          void runStage(goal.sessionID, reviewerID)
+        } catch (e) {
+          logWarn(`verification watchdog failed for ${goal.sessionID}`, e)
+        }
+      }
+    }
+
+    const verifyWatchdogTimer =
+      verifyWatchdogMs > 0
+        ? setInterval(() => {
+            void runVerifyWatchdog().catch((e: unknown) => logWarn("verification watchdog crashed", e))
+          }, verifyWatchdogMs)
+        : undefined
+    if (verifyWatchdogTimer) unrefTimer(verifyWatchdogTimer)
 
     const progressTimer = setInterval(() => {
       void runProgressSweep().catch((e: unknown) => logWarn("progress sweep failed", e))
@@ -1225,13 +1456,18 @@ export default {
       const { goals } = await readRegistry()
       for (const goal of goals) {
         if (goal.status !== "activated") continue
+        let executorSettled = true
         try {
           if (!(await ownsSession(goal.sessionID))) continue
           // Resolves immediately when the session is settled; otherwise waits
           // for the surviving run to finish (plugin reload case).
           await withTimeout(ctx.session.wait({ sessionID: goal.sessionID }), 10 * 60_000, "recovery wait")
         } catch {
-          continue
+          // Still working after the grace period. Do not skip the goal: a
+          // verification may still need re-attaching below. Only the "continue
+          // working" prompts are suppressed, so they are not stacked twice.
+          executorSettled = false
+          logWarn(`recovery: ${goal.sessionID} is still running; checking verification only`)
         }
         const current = await getGoal(goal.sessionID)
         if (!current || current.status !== "activated") continue
@@ -1255,13 +1491,17 @@ export default {
                   await withTimeout(ctx.session.wait({ sessionID: reviewerID }), remaining, "recovery verification")
                 }
                 const after = await lastAssistant(reviewerID)
-                if (after && startedAt > 0 && after.completedAt >= startedAt) {
-                  const text = after.text
-                  if (stage === "gate") {
-                    await processStageResult(goal.sessionID, "gate", { gate: parseGateVerdict(text), text })
-                  } else {
-                    await processStageResult(goal.sessionID, "detail", { verdict: parseVerifierVerdict(text), text })
-                  }
+                const baseline = current.verifyBaseline
+                const fresh =
+                  after && startedAt > 0 && after.completedAt >= startedAt
+                    ? baseline === null
+                      ? after.textAt >= startedAt
+                      : after.textIndex >= baseline
+                    : false
+                if (after && fresh) {
+                  // Only prose written after this stage started counts: an
+                  // unanswered round must not inherit last round's verdict.
+                  await handleStageText(goal.sessionID, stage, after.text)
                   consumed = true
                 }
               } catch (e) {
@@ -1294,8 +1534,10 @@ export default {
           }
           const registry = await readRegistry()
           const kickoff = registry.kickoffs.find(([id]) => id === goal.sessionID)?.[1]
+          if (!executorSettled) continue
           if (!current.kickoffSentAt && current.turns === 0 && kickoff) {
             // Spawned but the kickoff was never admitted: re-deliver it verbatim.
+            if (!(await claimRecovery(goal.sessionID))) continue
             await mutateGoal(goal.sessionID, "recovery-kickoff", (g) => {
               g.turns += 1
               g.kickoffSentAt = Date.now()
@@ -1303,6 +1545,13 @@ export default {
             await sendPrompt(current, kickoff, "recovery-kickoff")
             continue
           }
+          // Several generations can run recovery at once, and a generation that
+          // already delivered the restart prompt may still be waiting for the
+          // executor to answer: claim first, then skip a prompt that is already
+          // the unanswered tail of the transcript.
+          if (!(await claimRecovery(goal.sessionID))) continue
+          const tail = await lastEntry(goal.sessionID)
+          if (tail?.type === "user" && tail.text.includes("服务/插件发生重启")) continue
           await sendPrompt(current, P.recoveryContinue(current), "recovery")
         } catch (e) {
           logWarn(`goal recovery failed for ${goal.sessionID}`, e)
@@ -1421,6 +1670,7 @@ export default {
             verifyStage: null,
             verifyClaim: null,
             verifierStartedAt: null,
+            verifyBaseline: null,
             verifyModel: resolved.model ? modelKey(resolved.model) : null,
             verifyModelSource: resolved.source,
             lastVerifyAt: null,
@@ -1527,6 +1777,7 @@ export default {
       eventController.abort()
       clearInterval(heartbeat)
       clearInterval(progressTimer)
+      if (verifyWatchdogTimer) clearInterval(verifyWatchdogTimer)
       for (const timer of execFailTimers.values()) clearTimeout(timer)
       execFailTimers.clear()
       for (const registration of registrations) await registration.dispose()
