@@ -8,7 +8,13 @@
  *  - /goal {text}: an LLM extracts 实现要求(如何实现) and 验收要求(如何验收)
  *    from the raw text; the TUI shows both for confirmation/editing before the
  *    goal becomes "activated" (extraction + activation arrive through RPC).
- *  - Once activated, the goal session is driven by a stop-handling loop:
+ *  - Once activated, the goal session is driven by a stop-handling loop. A
+ *    settle only counts as a stop when NO descendant session (subagent) is
+ *    still running: while subagents work, the executor's "waiting" note is
+ *    interim, so the settle is deferred — never verified, never continued —
+ *    until the last descendant settles (the subagent-completion wake-up then
+ *    wakes the executor, whose own settle drives the loop; if no wake-up
+ *    arrives, a delayed recheck re-runs the settle handling).
  *      1. a stop with < min_text_chars of non-whitespace output is treated as
  *         a false stop (high reasoning effort) and directly continued;
  *      2. otherwise a verification round starts in the goal's persistent
@@ -59,6 +65,14 @@ const REGISTRY_KEY = "goals.v2"
 const LEADER_KEY_PREFIX = "goals.v2.leader."
 /** Dedupes settle events (execution.succeeded + session.idle double-fire). */
 const SETTLE_DEBOUNCE_MS = 1500
+/**
+ * Grace period before a deferred settle is re-evaluated after the last
+ * running descendant settled. Subagent completion normally wakes the
+ * executor (native subagent completion notice) within this window; when that
+ * wake-up lands, the executor's own settle drives the loop and the recheck
+ * stands down (executor busy, or a non-assistant wake message at its tail).
+ */
+const DESCENDANT_SETTLE_RECHECK_MS = 5_000
 const LEADER_HEARTBEAT_MS = 3_000
 const LEADER_STALE_MS = 12_000
 const EXEC_FAIL_RETRY_DELAY_MS = 30_000
@@ -107,6 +121,20 @@ type V2EventLoose = {
   type?: string
   data?: Record<string, unknown>
   location?: { directory?: string; workspaceID?: string }
+}
+
+/**
+ * Input slice of `ctx.session.create` this plugin uses. The generated host
+ * typing lags behind the server (it does not know `parentID`), so the plugin
+ * casts to this local shape instead of an opaque `Parameters<…>` cast.
+ */
+type SessionCreateInputLoose = {
+  parentID?: string | null
+  title?: string
+  agent?: string
+  model?: ModelRef
+  metadata?: Record<string, string | number | boolean | null>
+  permissions?: ReadonlyArray<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
 }
 
 type Registry = {
@@ -312,6 +340,15 @@ export default {
     const myGen = Date.now()
 
     const busySessions = new Set<string>()
+    /**
+     * child sessionID -> parent sessionID (null for roots), learned lazily via
+     * session.get for every session this location owns the first time it runs
+     * or settles. Together with session.list this enumerates a goal session's
+     * descendant (subagent) sessions; entries are dropped on session.deleted.
+     */
+    const sessionParent = new Map<string, string | null>()
+    /** Pending deferred-settle rechecks, at most one per goal session. */
+    const recheckTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const processing = new Set<string>()
     /** Sessions whose verification stage is being driven by this instance. */
     const stageInFlight = new Set<string>()
@@ -730,16 +767,16 @@ export default {
       }
       const resolved = await resolveVerifyModel(sessionID)
       const model = resolved.model
-      const createInput = {
-        // parentID makes this a native child/subagent session; the generated
-        // typing lags behind the server, hence the cast.
+      const createInput: SessionCreateInputLoose = {
+        // parentID makes this a native child/subagent session: OpenCode's own
+        // parentID machinery is the only descendant relation the plugin uses.
         parentID: sessionID,
         title: `[goal-review] ${clip(goal.accept.replace(/\s+/g, " "), 40)}`,
         agent: verifyAgent,
         ...(model ? { model } : {}),
         metadata: { source: "goal-plugin", kind: "review", goalSessionID: sessionID },
         permissions: VERIFIER_PERMISSIONS,
-      } as unknown as Parameters<typeof ctx.session.create>[0]
+      }
       const created = (await ctx.session.create(createInput)) as SessionInfoLoose
       const id = created?.id
       if (!id) throw new Error("reviewer session creation returned no id")
@@ -851,6 +888,180 @@ export default {
         unrefTimer(timer)
       })
       return Promise.race([settled, probe])
+    }
+
+    // ── Descendant (subagent) tracking ─────────────────────────────────────
+    //
+    // A settle of the goal session is only a real stop when no descendant
+    // session is running anymore. Descendants are tracked purely through
+    // OpenCode's native `parentID` relation. Candidates come from three
+    // sources, unioned:
+    //   - `session.created` events, which record the new session's parentID
+    //     immediately (so a fresh child is known before any list poll);
+    //   - session.list({ parentID }) walked recursively (native child sessions
+    //     such as `task` or the goal's own reviewer; also finds children that
+    //     predate this plugin load);
+    //   - the sessionParent map (parent links learned from session.get on
+    //     settle and from the traversal above), used for ancestor resolution.
+    // Running state itself is decided by the session.wait probe above, never
+    // by the event-fed busySessions set (which can miss pre-load runs).
+    // The goal's own reviewer session (and its subtree) is excluded: it is
+    // the plugin's verification machinery, not the executor's subagents.
+
+    /** Learns (once) and returns the parent of a session; null for roots. */
+    const ensureSessionParent = async (sessionID: string): Promise<string | null | undefined> => {
+      const known = sessionParent.get(sessionID)
+      if (known !== undefined) return known
+      try {
+        const info = (await ctx.session.get({ sessionID })) as SessionInfoLoose
+        const parentID = typeof info?.parentID === "string" && info.parentID ? info.parentID : null
+        sessionParent.set(sessionID, parentID)
+        return parentID
+      } catch {
+        return undefined
+      }
+    }
+
+    /** Direct children recorded in the event-learned parent map. */
+    const trackedChildren = (parentID: string): string[] => {
+      const out: string[] = []
+      for (const [child, parent] of sessionParent) {
+        if (parent === parentID) out.push(child)
+      }
+      return out
+    }
+
+    /** One page of session.list; [] when the host exposes no list or it fails. */
+    const listChildrenPage = async (
+      parentID: string,
+      cursor: string | undefined,
+    ): Promise<{ ids: string[]; next?: string }> => {
+      const domain = ctx.session as unknown as {
+        list?: (input: Record<string, unknown>) => Promise<unknown>
+      }
+      if (typeof domain.list !== "function") return { ids: [] }
+      try {
+        const raw = await domain.list.call(ctx.session, {
+          parentID,
+          limit: 100,
+          order: "desc",
+          ...(cursor ? { cursor } : {}),
+        })
+        const holder = raw as { data?: unknown; cursor?: { next?: unknown } } | undefined
+        const rows = Array.isArray(raw) ? raw : holder?.data
+        if (!Array.isArray(rows)) return { ids: [] }
+        const ids = rows
+          .map((r) => (r as { id?: unknown } | null)?.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0)
+        const next = holder?.cursor?.next
+        return { ids, next: typeof next === "string" && next ? next : undefined }
+      } catch {
+        return { ids: [] }
+      }
+    }
+
+    /**
+     * Every descendant session of the goal (breadth-first, bounded), minus
+     * the goal itself and the reviewer subtree. Children come from the
+     * event-learned parent map and from paged session.list({ parentID }) —
+     * the latter also discovers children created before this plugin load.
+     */
+    const descendantIDs = async (goal: GoalRecord): Promise<string[]> => {
+      const root = goal.sessionID
+      const seen = new Set<string>([root])
+      const out: string[] = []
+      const queue: string[] = [root]
+      for (let guard = 0; queue.length > 0 && guard < 200; guard += 1) {
+        const current = queue.shift() as string
+        const found = new Set<string>(trackedChildren(current))
+        // session.list is authoritative but paged: walk a few pages per level.
+        let cursor: string | undefined
+        for (let page = 0; page < 3; page += 1) {
+          const { ids, next } = await listChildrenPage(current, cursor)
+          for (const id of ids) found.add(id)
+          if (!next || next === cursor) break
+          cursor = next
+        }
+        for (const id of found) {
+          if (seen.has(id)) continue
+          seen.add(id)
+          // Remember the tree for later ancestor walks (descendant settles).
+          sessionParent.set(id, current)
+          if (id === goal.reviewerSessionID) continue
+          out.push(id)
+          queue.push(id)
+        }
+      }
+      return out
+    }
+
+    /** Descendants that are running right now (wait-probe authoritative). */
+    const runningDescendants = async (goal: GoalRecord): Promise<string[]> => {
+      const ids = await descendantIDs(goal)
+      if (ids.length === 0) return []
+      const probes = await Promise.all(
+        ids.map(async (id) => ((await isSessionIdle(id)) ? undefined : id)),
+      )
+      return probes.filter((id): id is string => id !== undefined)
+    }
+
+    /** Nearest activated-goal ancestor of a session, walking parent links. */
+    const findGoalAncestor = async (sessionID: string): Promise<string | undefined> => {
+      const seen = new Set<string>([sessionID])
+      let current = sessionID
+      for (let hop = 0; hop < 16; hop += 1) {
+        const parentID = await ensureSessionParent(current)
+        if (!parentID || seen.has(parentID)) return undefined
+        seen.add(parentID)
+        const ancestor = await getGoal(parentID)
+        if (ancestor?.status === "activated") return parentID
+        current = parentID
+      }
+      return undefined
+    }
+
+    /**
+     * A descendant settled: schedule one deferred re-evaluation of its goal.
+     * Fires only when the executor is still idle with its settle note as the
+     * transcript tail (no wake-up landed in between) — see recheckGoalSettle.
+     */
+    const maybeScheduleDescendantRecheck = async (settledID: string): Promise<void> => {
+      if (disposed || recheckTimers.size >= 64) return
+      if (!(await ownsSession(settledID))) return
+      const goalID = await findGoalAncestor(settledID)
+      if (!goalID || goalID === settledID || recheckTimers.has(goalID)) return
+      // The reviewer settling is verification machinery finishing, not
+      // executor subagents draining: never schedule a recheck for it.
+      if ((await getGoal(goalID))?.reviewerSessionID === settledID) return
+      const timer = setTimeout(() => {
+        recheckTimers.delete(goalID)
+        void recheckGoalSettle(goalID).catch((e: unknown) =>
+          logWarn(`descendant recheck failed for ${goalID}`, e),
+        )
+      }, DESCENDANT_SETTLE_RECHECK_MS)
+      unrefTimer(timer)
+      recheckTimers.set(goalID, timer)
+      log(`descendant ${settledID} settled; recheck of ${goalID} scheduled`)
+    }
+
+    /**
+     * Re-runs settle handling for a goal whose executor stopped while
+     * subagents were running. Stands down whenever the executor was woken in
+     * the meantime (busy again, or a wake/user message sits at its tail):
+     * that run's own settle will drive the loop.
+     */
+    const recheckGoalSettle = async (goalID: string): Promise<void> => {
+      if (disposed) return
+      if (!(await refreshLeadership())) return
+      if (!(await ownsSession(goalID))) return
+      const goal = await getGoal(goalID)
+      if (!goal || goal.status !== "activated" || goal.phase !== "working") return
+      if (busySessions.has(goalID)) return
+      if (!(await isSessionIdle(goalID))) return
+      const tail = await lastEntry(goalID)
+      if (!tail || tail.type !== "assistant") return
+      log(`descendant recheck: ${goalID} still idle after its subagents settled; re-evaluating`)
+      await onSettled(goalID, "descendant-recheck")
     }
 
     /**
@@ -1105,6 +1316,15 @@ export default {
     const startVerification = async (sessionID: string) => {
       const goal = await getGoal(sessionID)
       if (!goal || goal.status !== "activated" || goal.phase !== "working") return
+      // Never verify against a workspace the executor's subagents are still
+      // changing: a verification round requires the whole subtree settled.
+      const running = await runningDescendants(goal)
+      if (running.length > 0) {
+        log(
+          `verification deferred for ${sessionID}: ${running.length} descendant(s) still running (${running.join(",")})`,
+        )
+        return
+      }
       // Claim the phase before touching the reviewer so a concurrent settle (or
       // a plugin reload) can never start a second round.
       let claimed = false
@@ -1163,6 +1383,18 @@ export default {
       lastSettleAt.set(sessionID, now)
       processing.add(sessionID)
       try {
+        // The executor stopping is not a stop while its subagents are still
+        // running: its note is interim ("waiting for subagents"), so defer
+        // entirely — no stop counted, no continuation, no verification. The
+        // last descendant's settle re-evaluates via maybeScheduleDescendantRecheck
+        // (and the completion wake-up makes the executor's own settle drive).
+        const running = await runningDescendants(goal)
+        if (running.length > 0) {
+          log(
+            `settle ${sessionID} deferred: ${running.length} descendant(s) still running (${running.join(",")})`,
+          )
+          return
+        }
         const last = await lastAssistant(sessionID)
         // A settle that carries no new assistant output is a leftover event of
         // the run the last verification already judged: do not verify again.
@@ -1321,6 +1553,30 @@ export default {
 
     const handleEvent = async (event: V2EventLoose) => {
       const data = event.data ?? {}
+      // session.created carries the new session record itself (often without a
+      // top-level sessionID). Record its native parentID immediately, so a
+      // freshly spawned child is part of its goal's descendant tree before any
+      // session.list poll or settle event can observe it.
+      if (event.type === "session.created") {
+        const record = ((data.info ?? data.session ?? data) as SessionInfoLoose) ?? {}
+        const childID =
+          typeof record.id === "string" && record.id
+            ? record.id
+            : typeof data.sessionID === "string" && data.sessionID
+              ? data.sessionID
+              : undefined
+        if (!childID) return
+        const owned = event.location
+          ? locationMatches(event.location)
+          : locationMatches(record.location) || (await ownsSession(childID))
+        if (!owned) return
+        const parentID = typeof record.parentID === "string" && record.parentID ? record.parentID : null
+        sessionOwnership.set(childID, true)
+        sessionParent.set(childID, parentID)
+        log(`session.created ${childID} parent=${parentID ?? "(root)"}`)
+        if (parentID) void ensureSessionParent(parentID)
+        return
+      }
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
       if (!sessionID) return
       // Envelope location is authoritative when present (caches ownership);
@@ -1335,6 +1591,7 @@ export default {
         case "session.execution.started": {
           busySessions.add(sessionID)
           cancelExecFailTimer(sessionID)
+          if (await ownsSession(sessionID)) void ensureSessionParent(sessionID)
           break
         }
         case "session.status": {
@@ -1343,8 +1600,10 @@ export default {
           if (type === "busy") {
             busySessions.add(sessionID)
             cancelExecFailTimer(sessionID)
+            if (await ownsSession(sessionID)) void ensureSessionParent(sessionID)
           } else if (type === "idle") {
             busySessions.delete(sessionID)
+            void maybeScheduleDescendantRecheck(sessionID)
             void onSettled(sessionID, "session.status")
           }
           break
@@ -1361,11 +1620,13 @@ export default {
             }
             return false
           })
+          void maybeScheduleDescendantRecheck(sessionID)
           void onSettled(sessionID, event.type)
           break
         }
         case "session.execution.failed": {
           busySessions.delete(sessionID)
+          void maybeScheduleDescendantRecheck(sessionID)
           const goal = await getGoal(sessionID)
           if (!goal || goal.status !== "activated") break
           const failures = goal.execFailures + 1
@@ -1393,6 +1654,13 @@ export default {
               const current = await getGoal(sessionID)
               if (!current || current.status !== "activated") return
               if (busySessions.has(sessionID)) return
+              // Subagents still working: waking the executor now only makes
+              // it spin-wait. Its own settle (or the descendant recheck)
+              // drives the loop once the subtree is quiet.
+              if ((await runningDescendants(current)).length > 0) {
+                log(`exec-fail retry deferred for ${sessionID}: descendants still running`)
+                return
+              }
               await sendPrompt(current, P.execFailContinue(), "exec-fail-retry")
             })()
           }, EXEC_FAIL_RETRY_DELAY_MS)
@@ -1404,12 +1672,19 @@ export default {
           // A user interrupt is intentional: never auto-continue from it.
           busySessions.delete(sessionID)
           cancelExecFailTimer(sessionID)
+          void maybeScheduleDescendantRecheck(sessionID)
           break
         }
         case "session.deleted": {
           busySessions.delete(sessionID)
           cancelExecFailTimer(sessionID)
           sessionOwnership.delete(sessionID)
+          sessionParent.delete(sessionID)
+          const pendingRecheck = recheckTimers.get(sessionID)
+          if (pendingRecheck) {
+            clearTimeout(pendingRecheck)
+            recheckTimers.delete(sessionID)
+          }
           const registry = await readRegistry()
           if (registry.goals.some((g) => g.sessionID === sessionID)) {
             registry.goals = registry.goals.filter((g) => g.sessionID !== sessionID)
@@ -1535,6 +1810,16 @@ export default {
           const registry = await readRegistry()
           const kickoff = registry.kickoffs.find(([id]) => id === goal.sessionID)?.[1]
           if (!executorSettled) continue
+          // Executor settled but its subagents survived the restart and are
+          // still running: do not wake it with a recovery prompt. The last
+          // descendant settle re-evaluates the goal (recheck path).
+          const surviving = await runningDescendants(current)
+          if (surviving.length > 0) {
+            log(
+              `recovery: ${goal.sessionID} deferred; ${surviving.length} descendant(s) still running (${surviving.join(",")})`,
+            )
+            continue
+          }
           if (!current.kickoffSentAt && current.turns === 0 && kickoff) {
             // Spawned but the kickoff was never admitted: re-deliver it verbatim.
             if (!(await claimRecovery(goal.sessionID))) continue
@@ -1760,6 +2045,7 @@ export default {
 
     log(`setup complete (${instanceId}); registry has ${(await readRegistry()).goals.length} goal(s)`)
 
+
     // ── Cleanup ────────────────────────────────────────────────────────────
 
     return async () => {
@@ -1775,6 +2061,8 @@ export default {
         /* best effort */
       }
       eventController.abort()
+      for (const timer of recheckTimers.values()) clearTimeout(timer)
+      recheckTimers.clear()
       clearInterval(heartbeat)
       clearInterval(progressTimer)
       if (verifyWatchdogTimer) clearInterval(verifyWatchdogTimer)

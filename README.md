@@ -14,7 +14,7 @@ English | [简体中文](./README.zh-CN.md)
 
 `/goal` turns a free-form request into two explicit sections — *implementation requirements* and *acceptance
 requirements* — extracted by the model and confirmed by you in an editable dialog. Once activated, every time the goal
-session stops, the plugin checks the stop, runs a review round, and either continues the work with the reviewer's feedback
+session stops with no subagents still running, the plugin checks the stop, runs a review round, and either continues the work with the reviewer's feedback
 or closes the goal as complete / impossible.
 
 The executing model is never asked to judge its own work.
@@ -23,7 +23,10 @@ The executing model is never asked to judge its own work.
 
 - **Two-part goal contract** — implementation + acceptance requirements, extracted by the LLM and confirmed before the
   goal starts.
-- **Auto-continue loop** — on every stop of an activated goal, the plugin decides whether to continue, verify or stop.
+- **Auto-continue loop** — on every true stop of an activated goal (executor stopped and no subagents running), the plugin decides whether to continue, verify or stop.
+- **Native subagent tracking** — descendant sessions are discovered through OpenCode's native `parentID` relation
+  (created events + paged `session.list`), so no extra subagent plugin is required before a goal can wait for its
+  subagents.
 - **Persistent independent reviewer** — one child session per goal, reused across all rounds, with its own context,
   agent and optional dedicated model; write-class permissions are denied.
 - **Two-stage review** — a cheap delivery-note gate first (no tools), then a detailed workspace inspection only when the
@@ -107,7 +110,11 @@ Goal status values: `activated`, `paused`, `complete`, `impossible`.
 
 ## The execution loop
 
-While a goal is `activated`, the plugin reacts to every time the goal session settles (stops):
+While a goal is `activated`, the plugin reacts whenever the goal session settles (stops) **and none of its
+subagent sessions are still running**. A stop made while subagents are working (e.g. "waiting for subagents") is
+deferred entirely — no stop counted, no continuation prompt, no verification — until the last subagent settles.
+Subagent completions normally wake the executor, whose next stop then drives the loop; if no wake-up arrives, a
+delayed recheck re-evaluates the deferred stop.
 
 1. **False-stop check** — if the stop output has fewer than `min_text_chars` non-whitespace characters, it is treated as
    an accidental stop (e.g. high reasoning effort producing an empty turn) and the session is continued directly.
@@ -133,6 +140,17 @@ While a goal is `activated`, the plugin reacts to every time the goal session se
    the session context via a transient generation, which does not touch the conversation history.
 6. **Restart recovery** — after a server restart or plugin reload, every activated goal is recovered. An in-flight review
    is reattached and its verdict consumed; a lost current step is re-sent in the same reviewer session.
+
+### Subagent tracking
+
+Descendants are tracked through OpenCode's **native `parentID` relation** only — no extra subagent plugin is required:
+
+- `session.created` events record a new session's `parentID` immediately, so a freshly spawned child is known before
+  any polling happens.
+- `session.list({ parentID })` is walked recursively (paged) for every level, so descendants created before the plugin
+  loaded are discovered too.
+- A session counts as running only while its `session.wait` probe is unsettled, never from event bookkeeping alone.
+- The reviewer session and its subtree are excluded: reviews are the plugin's own machinery, not executor subagents.
 
 ### Reviewer independence
 
@@ -211,6 +229,7 @@ Options are passed through the plugin entry (`plugins[].options`):
 ```bash
 npm install
 npm run typecheck   # tsc --noEmit
+npm test            # node --test (Node >= 22.18 type stripping)
 ```
 
 There is no build step — the plugin host consumes the TypeScript sources directly. For local development, point the

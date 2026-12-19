@@ -41,7 +41,8 @@
     "tsconfig.json"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.mjs\""
   },
   "peerDependencies": {
     "@opentui/core": ">=0.5.12",
